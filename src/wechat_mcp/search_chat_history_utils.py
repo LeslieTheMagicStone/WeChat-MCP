@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import calendar
-from collections.abc import Callable, Sequence
-from contextlib import ExitStack
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 import math
@@ -70,6 +70,7 @@ from .search_chat_messages_utils import (
     _DETAIL_TIMESTAMP_RE,
     _LeftPaneSingleClicker,
     _NO_RESULTS_RE,
+    _compute_search_detail_max_scrolls,
     _locate_and_click_chat_history_in_popup,
     _normalize_search_timestamp,
     _scroll_left_pane,
@@ -658,11 +659,21 @@ def _capture_live_per_chat_window(
     return (norm.window, norm.snapshot)
 
 
+def _self_activation_guard(pid: int, reason: str) -> AbstractContextManager[None]:
+    if not _wx_ax.is_live_wechat_pid(pid):
+        return nullcontext()
+    return require_foreground_session(pid, reason=reason, activate_on_enter=False)
+
+
 def _close_per_chat_history_window(pid: int, target_wid: int, main_wid: int) -> None:
     """Close an owned `UniqueChatSearchMsgWindow` via `AXCloseButton` -> safe expanded red button."""
     if target_wid == main_wid:
         return
+    with _self_activation_guard(pid, "close_per_chat_history_window"):
+        _close_history_window_by_id(pid, target_wid)
 
+
+def _close_history_window_by_id(pid: int, target_wid: int) -> None:
     def _get_live() -> dict[str, Any] | None:
         return next(
             (w for w in _wx_vis.list_wechat_windows(pid) if int(w["window_id"]) == target_wid),
@@ -1103,6 +1114,110 @@ def _is_per_chat_search_bar_unfiltered(
     if _detect_any_search_bar_chip(snap, layout, sb_boxes=non_empty) is not None:
         return False
     return _are_search_bar_boxes_only_placeholder(non_empty)
+
+
+def _is_search_bar_chrome_box(
+    box: OCRTextBox, layout: PerChatHistoryLayout
+) -> bool:
+    """Return True for non-query search-bar chrome (left lens icon or bare caret)."""
+    stripped = " ".join(box.text.strip().split()).strip("|｜丨¦ ")
+    if not stripped:
+        return True
+    return bool(
+        _STANDALONE_SEARCH_LENS_RE.match(stripped)
+        and box.rect.x <= layout.search_bar.x + 40.0
+    )
+
+
+def _apply_per_chat_all_query(
+    pid: int,
+    pwid: int,
+    psnap: WindowSnapshot,
+    playout: PerChatHistoryLayout,
+    cleaned_query: str,
+    *,
+    owned_by_us: bool,
+    refresh_fn: Callable[..., WindowSnapshot | None],
+) -> WindowSnapshot:
+    """Apply a keyword without mistaking a stale filter or a missed paste for results."""
+    if not owned_by_us and not _is_per_chat_search_bar_unfiltered(psnap, playout):
+        raise SearchChatHistoryError(
+            "history_window_unavailable",
+            "Reused per-chat Search Chat History window retained an active filter or query.",
+        )
+
+    def _list_signature() -> bytes:
+        return compute_region_signature(
+            psnap.image_1x, playout.list_area, grid_size=(64, 64), insets=(8, 6, 16, 6)
+        )
+
+    pre_list_sig = _list_signature()
+    for attempt in range(2):
+        if attempt:
+            invalidate_slps_focus(pid, pwid)
+        qx = min(playout.search_bar.right - 24.0, max(playout.search_bar.x + 48.0, 120.0))
+        qy = playout.search_bar.center[1]
+        with target_window_context(pid, pwid):
+            _wx_ax.click_screen_point(*psnap.to_screen_point(qx, qy))
+            time.sleep(0.06)
+            _wx_ax.paste_text(cleaned_query, select_all=True)
+        time.sleep(0.38)
+        last_sig: bytes | None = None
+        unchanged_blank_frames = 0
+
+        def _probe_ready() -> bool | None:
+            nonlocal psnap, playout, last_sig, unchanged_blank_frames
+            cand = refresh_fn(fallback_to_last=True)
+            if cand is None:
+                unchanged_blank_frames = 0
+                return None
+            psnap = cand
+            playout = detect_per_chat_history_layout(psnap.image_1x)
+            prev_sig, last_sig = last_sig, _list_signature()
+            if signatures_match(last_sig, pre_list_sig):
+                unchanged_blank_frames = 0
+                return None
+            # The list can briefly go blank while the filtered rows are loading.
+            if _wx_vis.ocr_region(psnap, playout.list_area):
+                return True
+            unchanged_blank_frames = (
+                unchanged_blank_frames + 1 if signatures_match(last_sig, prev_sig) else 1
+            )
+            return True if unchanged_blank_frames >= 3 else None
+
+        list_changed = _wx_ax.poll_until(_probe_ready, timeout=1.2, interval=0.12)
+        if last_sig is None:
+            break
+        sb_boxes = [
+            b for b in _search_bar_boxes_from_chrome(psnap, playout)
+            if b.text and b.text.strip()
+        ]
+        if _are_search_bar_boxes_only_placeholder(sb_boxes):
+            # A visible placeholder rules out a paste unless the user literally searched for it.
+            if _SEARCH_PLACEHOLDER_RE.match(cleaned_query) and list_changed:
+                return psnap
+            continue
+        query_boxes = [
+            b for b in sb_boxes if not _is_search_bar_chrome_box(b, playout)
+        ]
+        if query_boxes:
+            if _detect_any_search_bar_chip(psnap, playout, sb_boxes=sb_boxes) is None:
+                return psnap
+            # Allow plain tab-alias queries ("Files", "文件") when no chip chrome is present.
+            query_text = " ".join(
+                " ".join(b.text.strip().split())
+                for b in sorted(query_boxes, key=lambda item: item.rect.x)
+            )
+            if query_text.casefold() == " ".join(cleaned_query.split()).casefold():
+                return psnap
+        elif list_changed:
+            # Vision may miss an emoji-only query on either attempt.
+            return psnap
+
+    raise SearchChatHistoryError(
+        "history_window_unavailable",
+        "Per-chat search input did not accept query in background.",
+    )
 
 
 def _reset_reused_per_chat_window(
@@ -4404,6 +4519,51 @@ def _session_supports_per_chat_history_window(
     return hdr_cnt is not None
 
 
+def _resolve_open_chat_for_background_history(
+    pid: int,
+    cleaned_chat: str | None,
+    *,
+    current_chat_hint: str | None = None,
+    require_direct_history_button: bool = False,
+) -> str | None:
+    """Identify a searchable open chat without changing tabs or selecting a session."""
+    # Only global search can disambiguate siblings with the same visible prefix.
+    if cleaned_chat is not None and _wx_ax.split_elided_chat_prefix(cleaned_chat)[1]:
+        return None
+    if (
+        not _wx_ax.is_live_wechat_pid(pid)
+        and _wx_ax.get_or_capture_main_window is _wx_ax._ORIG_GET_OR_CAPTURE_MAIN_WINDOW
+    ):
+        return None
+    try:
+        _, msnap, mlay = _wx_ax.get_or_capture_main_window()
+        if mlay.chat_header is None:
+            return None
+        nav_slots = _detect_nav_rail_icon_slots(msnap.image_1x)
+        if len(nav_slots) >= 2 and not nav_slots[0][2]:
+            return None
+
+        if cleaned_chat is None:
+            matched = current_chat_hint or _wx_ax.get_current_chat_name()
+        else:
+            ok_reuse, matched = _wx_ax.can_reuse_open_chat(cleaned_chat)
+            if not ok_reuse:
+                return None
+        if not matched or is_sidebar_aggregator_name(matched):
+            return None
+
+        if require_direct_history_button:
+            if _wx_ax.detect_chat_header_history_button(msnap.image_1x, mlay.chat_header) is None:
+                return None
+        elif not _session_supports_per_chat_history_window(msnap, mlay.chat_header, matched):
+            return None
+        return matched
+    except Exception as exc:
+        if find_wechat_operation_error(exc) is not None:
+            raise
+        return None
+
+
 def _open_per_chat_history_window_from_open_chat(
     pid: int,
     main_wid: int,
@@ -4412,6 +4572,9 @@ def _open_per_chat_history_window_from_open_chat(
     main_bounds: Rect | None = None,
     session_stack: ExitStack | None = None,
     session_state: _PerChatSessionState | None = None,
+    reuse_only: bool = False,
+    allow_drawer_fallback: bool = True,
+    verify_title: bool = True,
 ) -> tuple[dict[str, Any], WindowSnapshot, bool, str]:
     """
     Open `<chat>`'s standalone `Search Chat History` (`UniqueChatSearchMsgWindow`) directly
@@ -4422,6 +4585,27 @@ def _open_per_chat_history_window_from_open_chat(
     """
     state = session_state if session_state is not None else _PerChatSessionState()
 
+    def _checked_chat_name(win: dict[str, Any]) -> str | None:
+        parsed = parse_per_chat_search_window_title(str(win.get("title") or ""))
+        if parsed is None:
+            return None
+        if verify_title and not (
+            _wx_ax.is_same_chat_name(
+                parsed[0],
+                resolved_chat,
+                allow_cjk_drift=True,
+                allow_current_elided=False,
+            )
+            or _wx_ax.matches_wecom_header_org_blur(resolved_chat, parsed[0])
+            or _wx_ax.matches_wecom_header_org_blur(parsed[0], resolved_chat)
+        ):
+            raise SearchChatHistoryError(
+                "history_window_unavailable",
+                "The opened Search Chat History window belongs to another chat.",
+                {"chat_name": resolved_chat},
+            )
+        return parsed[0]
+
     def _prepare_opened_window(
         win_dict: dict[str, Any],
         owned: bool,
@@ -4431,6 +4615,8 @@ def _open_per_chat_history_window_from_open_chat(
         state.pwid = cand_wid
         state.owned_by_us = owned
         try:
+            # The title can settle during recovery. Check before moving or resetting the window.
+            initial_name = _checked_chat_name(win_dict)
             norm = _wx_ax.ensure_window_capturable(
                 pid,
                 win_dict,
@@ -4441,13 +4627,10 @@ def _open_per_chat_history_window_from_open_chat(
             )
             live_w = norm.window
             snap_w = norm.snapshot
-            parsed_t = parse_per_chat_search_window_title(
-                str(live_w.get("title") or win_dict.get("title") or "")
-            )
             canon_name = (
-                parsed_t[0]
-                if parsed_t is not None
-                else canonicalize_chat_title(fallback_title, requested_name=resolved_chat)
+                _checked_chat_name(live_w)
+                or initial_name
+                or canonicalize_chat_title(fallback_title, requested_name=resolved_chat)
             )
             if not owned:
                 lay_w = detect_per_chat_history_layout(snap_w.image_1x)
@@ -4492,8 +4675,8 @@ def _open_per_chat_history_window_from_open_chat(
                     try:
                         _close_per_chat_history_window(pid, cand_wid, main_wid)
                         state.closed = True
-                    except Exception:  # noqa: BLE001
-                        pass
+                    except Exception as close_exc:
+                        logger.debug("Failed to close history window %d: %s", cand_wid, close_exc)
             if is_passthrough:
                 raise
             if isinstance(exc, Exception):
@@ -4511,11 +4694,40 @@ def _open_per_chat_history_window_from_open_chat(
     if existing is not None:
         ewin, etitle = existing
         return _prepare_opened_window(ewin, False, etitle)
+    if reuse_only:
+        raise SearchChatHistoryError(
+            "history_window_unavailable",
+            "The existing per-chat Search Chat History window disappeared.",
+            {"chat_name": resolved_chat},
+        )
 
     _wx_ax.invalidate_main_window_cache()
     _, msnap, mlay = _wx_ax.get_or_capture_main_window(post_activate_sleep=0.08)
     if main_bounds is None:
         main_bounds = msnap.bounds
+    # Release the self-activation guard before capture can acquire a Stage 2 lease.
+    with _self_activation_guard(pid, "open_per_chat_history_window"):
+        win, owned, fallback_title = _trigger_per_chat_history_window(
+            pid, main_wid, resolved_chat, msnap, mlay,
+            main_bounds=main_bounds,
+            state=state,
+            allow_drawer_fallback=allow_drawer_fallback,
+        )
+    return _prepare_opened_window(win, owned, fallback_title)
+
+
+def _trigger_per_chat_history_window(
+    pid: int,
+    main_wid: int,
+    resolved_chat: str,
+    msnap: WindowSnapshot,
+    mlay: _wx_vis.MainWindowLayout,
+    *,
+    main_bounds: Rect,
+    state: _PerChatSessionState,
+    allow_drawer_fallback: bool,
+) -> tuple[dict[str, Any], bool, str]:
+    """Click the history trigger and wait for the new window and its title to settle."""
     if mlay.chat_header is None:
         eff_hdr = _wx_ax._effective_chat_header_rect(mlay)
         eff_title = (
@@ -4641,6 +4853,12 @@ def _open_per_chat_history_window_from_open_chat(
                         time.sleep(0.08)
 
     if found_p is None:
+        if not allow_drawer_fallback:
+            raise SearchChatHistoryError(
+                "history_window_unsupported",
+                "Could not open Search Chat History directly from the chat header.",
+                {"chat_name": resolved_chat},
+            )
         if resolved_chat.casefold() in BUILTIN_NO_DRAWER_CHAT_NAMES:
             raise SearchChatHistoryError(
                 "history_window_unsupported",
@@ -4820,9 +5038,7 @@ def _open_per_chat_history_window_from_open_chat(
     )
     if not refreshed.get("title") and pwin.get("title"):
         refreshed = {**refreshed, "title": pwin["title"]}
-    return _prepare_opened_window(
-        refreshed, owned_by_us, hdr_title or resolved_chat
-    )
+    return refreshed, owned_by_us, hdr_title or resolved_chat
 
 
 _CLOCK_ONLY_TIME_RE = re.compile(
@@ -5190,15 +5406,44 @@ def search_chat_history_workflow(
             err_msg,
             {"chat_name": active_chat_for_reuse},
         )
+    keyword_search = norm_cat == "all" and cleaned_query is not None
+    elided_keyword_target = (
+        keyword_search
+        and cleaned_chat is not None
+        and _wx_ax.split_elided_chat_prefix(cleaned_chat)[1]
+    )
     pre_existing = (
         _find_existing_per_chat_window(pid, main_wid, active_chat_for_reuse)
-        if active_chat_for_reuse
+        if active_chat_for_reuse and not elided_keyword_target
         else None
     )
 
-    # 2. Zero-chat-switch global SearchMsgWindow fast path when `category == "all"` and `query` is set.
+    # 2. Prefer an already open chat for keywords, otherwise search globally without switching.
     fast_path_errors: list[SearchChatHistoryError] = []
-    if pre_existing is None and norm_cat == "all" and cleaned_query is not None:
+
+    def _global_keyword_search(target_chat: str) -> dict[str, Any] | None:
+        assert cleaned_query is not None
+        return _try_zero_switch_global_keyword_fast_path(
+            pid=pid,
+            main_wid=main_wid,
+            main_bounds=main_bounds,
+            main_title=main_title,
+            target_chat=target_chat,
+            cleaned_query=cleaned_query,
+            date_from=parsed_from,
+            date_to=parsed_to,
+            today=today,
+            limit=norm_limit,
+            offset=norm_offset,
+            fallback_error_sink=fast_path_errors,
+        )
+
+    background_chat = pre_existing[1] if pre_existing is not None else None
+    if keyword_search and background_chat is None:
+        background_chat = _resolve_open_chat_for_background_history(
+            pid, cleaned_chat, current_chat_hint=active_chat_for_reuse
+        )
+    if keyword_search and background_chat is None:
         fast_target = active_chat_for_reuse
         if fast_target is None:
             raise SearchChatHistoryError(
@@ -5279,26 +5524,13 @@ def search_chat_history_workflow(
                     "next_offset": None,
                 }
         if not fast_path_errors:
-            fast_res = _try_zero_switch_global_keyword_fast_path(
-                pid=pid,
-                main_wid=main_wid,
-                main_bounds=main_bounds,
-                main_title=main_title,
-                target_chat=fast_target,
-                cleaned_query=cleaned_query,
-                date_from=parsed_from,
-                date_to=parsed_to,
-                today=today,
-                limit=norm_limit,
-                offset=norm_offset,
-                fallback_error_sink=fast_path_errors,
-            )
+            fast_res = _global_keyword_search(fast_target)
             if fast_res is not None:
                 return fast_res
 
-    # 3. Resolve/open target chat in main window (unless pre_existing matched directly).
-    if pre_existing is not None:
-        resolved_chat = pre_existing[1]
+    # 3. Resolve/open the target in the main window only if needed.
+    if background_chat is not None:
+        resolved_chat = background_chat
     elif cleaned_chat is None:
         resolved_chat_opt = _wx_ax.get_current_chat_name()
         if resolved_chat_opt is None:
@@ -5398,72 +5630,11 @@ def search_chat_history_workflow(
             future_res["source"] = fallback_future_source
         return future_res
 
-    pwid: int | None = None
-    owned_by_us = False
-    session_stack = ExitStack()
-    session_state = _PerChatSessionState()
-    pre_turn_all_wids = {
-        *(int(x["window_id"]) for x in _list_all_pid_cgwindows(pid)),
-        *(int(w["window_id"]) for w in _wx_vis.list_wechat_windows(pid)),
-        *(_snapshot_live_ax_window_ids(pid) or ()),
-    }
-
-    try:
-        if _wx_ax.is_live_wechat_pid(pid):
-            session_stack.enter_context(
-                require_foreground_session(
-                    pid,
-                    reason="guard_per_chat_history_self_activation",
-                    activate_on_enter=False,
-                )
-            )
-        try:
-            pwin, psnap, owned_by_us, resolved_chat = (
-                _open_per_chat_history_window_from_open_chat(
-                    pid,
-                    main_wid,
-                    resolved_chat,
-                    main_bounds=main_bounds,
-                    session_stack=session_stack,
-                    session_state=session_state,
-                )
-            )
-        except SearchChatHistoryError as open_exc:
-            if open_exc.error_code == "history_window_unsupported":
-                if fast_path_errors:
-                    raise fast_path_errors[0] from open_exc
-                if norm_cat == "all":
-                    return _search_open_main_pane_history_fallback(
-                        resolved_chat=resolved_chat,
-                        cleaned_query=cleaned_query,
-                        parsed_from=parsed_from,
-                        parsed_to=parsed_to,
-                        today=today,
-                        norm_limit=norm_limit,
-                        norm_offset=norm_offset,
-                        use_date_jump=use_date_jump,
-                        open_exc=open_exc,
-                    )
-            raise
-        pwid = int(pwin["window_id"])
-        latest_pwin_box = [pwin]
-
-        def _refresh_pwin_snap(
-            *, fallback_to_last: bool = False
-        ) -> WindowSnapshot | None:
-            cap = _capture_live_per_chat_window(
-                pid,
-                pwid,
-                latest_pwin_box[0] if fallback_to_last else None,
-                main_bounds=main_bounds,
-                session_stack=session_stack,
-                recovery_state=session_state.recovery,
-            )
-            if cap is None:
-                return None
-            latest_pwin_box[0] = cap[0]
-            return cap[1]
-
+    def _scan_window(window: _PerChatHistorySession) -> dict[str, Any]:
+        pwid, psnap = window.pwid, window.snapshot
+        owned_by_us, resolved_chat = window.owned_by_us, window.chat_name
+        session_stack, session_state = window.stack, window.state
+        _refresh_pwin_snap = window.refresh
         playout = detect_per_chat_history_layout(psnap.image_1x)
         needed = norm_offset + norm_limit + 1
 
@@ -5638,14 +5809,11 @@ def search_chat_history_workflow(
 
         elif norm_cat == "all":
             if cleaned_query is not None:
-                with target_window_context(pid, pwid):
-                    _wx_ax.click_screen_point(
-                        *psnap.to_screen_point(120.0, playout.search_bar.center[1])
-                    )
-                    time.sleep(0.06)
-                    _wx_ax.paste_text(cleaned_query, select_all=True)
-                time.sleep(0.38)
-                psnap = _refresh_pwin_snap(fallback_to_last=True) or psnap
+                psnap = _apply_per_chat_all_query(
+                    pid, pwid, psnap, playout, cleaned_query,
+                    owned_by_us=owned_by_us,
+                    refresh_fn=_refresh_pwin_snap,
+                )
             all_items, exhausted, truncated, oldest_dt = (
                 _collect_all_messages_newest_first(
                     pid=pid,
@@ -5768,6 +5936,118 @@ def search_chat_history_workflow(
                 if newest_dt_str is not None:
                     result["newest_scanned_date"] = newest_dt_str
         return result
+
+    try:
+        with _per_chat_history_window_session(
+            pid, main_wid, main_bounds, main_title, resolved_chat,
+            reuse_only=pre_existing is not None,
+            verify_title=cleaned_chat is not None or pre_existing is not None,
+        ) as window:
+            return _scan_window(window)
+    except SearchChatHistoryError as exc:
+        if find_wechat_operation_error(exc) is not None:
+            raise
+        # Finish cleanup (including Stage Manager leases) before opening global search.
+        if (
+            keyword_search
+            and background_chat is not None
+            and exc.error_code in ("history_window_unavailable", "history_window_unsupported")
+        ):
+            fast_res = _global_keyword_search(resolved_chat)
+            if fast_res is not None:
+                return fast_res
+        if exc.error_code == "history_window_unsupported":
+            if fast_path_errors:
+                raise fast_path_errors[0] from exc
+            if norm_cat == "all":
+                return _search_open_main_pane_history_fallback(
+                    resolved_chat=resolved_chat,
+                    cleaned_query=cleaned_query,
+                    parsed_from=parsed_from,
+                    parsed_to=parsed_to,
+                    today=today,
+                    norm_limit=norm_limit,
+                    norm_offset=norm_offset,
+                    use_date_jump=use_date_jump,
+                    open_exc=exc,
+                )
+        raise
+
+
+@dataclass(frozen=True)
+class _PerChatHistorySession:
+    pwid: int
+    snapshot: WindowSnapshot
+    owned_by_us: bool
+    chat_name: str
+    refresh: Callable[..., WindowSnapshot | None]
+    stack: ExitStack
+    state: _PerChatSessionState
+
+
+@contextmanager
+def _per_chat_history_window_session(
+    pid: int,
+    main_wid: int,
+    main_bounds: Rect,
+    main_title: str,
+    resolved_chat: str,
+    *,
+    reuse_only: bool = False,
+    allow_drawer_fallback: bool = True,
+    verify_title: bool = True,
+) -> Iterator[_PerChatHistorySession]:
+    """Manage capture, ownership, and Stage Manager recovery for one history window."""
+    pwid: int | None = None
+    owned_by_us = False
+    session_stack = ExitStack()
+    session_state = _PerChatSessionState()
+    pre_turn_all_wids = {
+        *(int(x["window_id"]) for x in _list_all_pid_cgwindows(pid)),
+        *(int(w["window_id"]) for w in _wx_vis.list_wechat_windows(pid)),
+        *(_snapshot_live_ax_window_ids(pid) or ()),
+    }
+
+    try:
+        pwin, psnap, owned_by_us, resolved_chat = _open_per_chat_history_window_from_open_chat(
+            pid,
+            main_wid,
+            resolved_chat,
+            main_bounds=main_bounds,
+            session_stack=session_stack,
+            session_state=session_state,
+            reuse_only=reuse_only,
+            allow_drawer_fallback=allow_drawer_fallback,
+            verify_title=verify_title,
+        )
+        pwid = int(pwin["window_id"])
+
+        def _refresh_pwin_snap(
+            *, fallback_to_last: bool = False
+        ) -> WindowSnapshot | None:
+            nonlocal pwin
+            cap = _capture_live_per_chat_window(
+                pid,
+                pwid,
+                pwin if fallback_to_last else None,
+                main_bounds=main_bounds,
+                session_stack=session_stack,
+                recovery_state=session_state.recovery,
+            )
+            if cap is None:
+                return None
+            pwin, snap = cap
+            return snap
+
+        yield _PerChatHistorySession(
+            pwid=pwid,
+            snapshot=psnap,
+            owned_by_us=owned_by_us,
+            chat_name=resolved_chat,
+            refresh=_refresh_pwin_snap,
+            stack=session_stack,
+            state=session_state,
+        )
     finally:
         with uninterruptible_cleanup():
             eff_pwid = pwid if pwid is not None else session_state.pwid
@@ -5912,3 +6192,97 @@ def search_chat_history_workflow(
             finally:
                 _wx_ax.invalidate_main_window_cache()
                 session_stack.close()
+
+
+def try_background_open_chat_message_search(
+    pid: int,
+    main_wid: int,
+    main_bounds: Rect,
+    main_title: str,
+    *,
+    cleaned_chat: str,
+    cleaned_query: str,
+    limit: int,
+    offset: int,
+) -> dict[str, Any] | None:
+    """Search one chat without switching sessions or opening Chat Info, or defer to Cmd+F."""
+    if _wx_ax.split_elided_chat_prefix(cleaned_chat)[1]:
+        return None
+    try:
+        pre_existing = _find_existing_per_chat_window(pid, main_wid, cleaned_chat)
+        if pre_existing is not None:
+            target_chat = pre_existing[1]
+        else:
+            target_chat = _resolve_open_chat_for_background_history(
+                pid, cleaned_chat, require_direct_history_button=True
+            )
+            if target_chat is None:
+                return None
+
+        with _per_chat_history_window_session(
+            pid, main_wid, main_bounds, main_title, target_chat,
+            reuse_only=pre_existing is not None,
+            allow_drawer_fallback=False,
+        ) as window:
+            resolved_chat = window.chat_name
+            psnap = _apply_per_chat_all_query(
+                pid,
+                window.pwid,
+                window.snapshot,
+                detect_per_chat_history_layout(window.snapshot.image_1x),
+                cleaned_query,
+                owned_by_us=window.owned_by_us,
+                refresh_fn=window.refresh,
+            )
+            needed = offset + limit + 1
+            all_items, exhausted, truncated, _ = _collect_all_messages_newest_first(
+                pid=pid,
+                win_id=window.pwid,
+                initial_snap=psnap,
+                detail_area_fn=lambda sn: detect_per_chat_history_layout(sn.image_1x).list_area,
+                chat_label=resolved_chat,
+                date_from=None,
+                date_to=None,
+                today=date.today(),
+                needed_count=needed,
+                capture_live_fn=window.refresh,
+                max_scrolls_override=_compute_search_detail_max_scrolls(needed),
+            )
+    except (SearchChatHistoryError, RuntimeError) as exc:
+        if find_wechat_operation_error(exc) is not None:
+            raise
+        logger.warning("Background history search failed, falling back to Cmd+F: %s", exc)
+        return None
+
+    page_msgs = [
+        {
+            "chat_name": resolved_chat,
+            "sender": item["sender"],
+            "time": item["time"],
+            "text": item["text"],
+        }
+        for item in all_items[offset : offset + limit]
+    ]
+    has_more = len(all_items) > offset + limit
+    total_matches = len(all_items) if exhausted else None
+    summary = {"chat_name": resolved_chat, "returned_count": len(page_msgs)}
+    if total_matches is not None:
+        summary["match_count"] = total_matches
+    result: dict[str, Any] = {
+        "ok": True,
+        "query": cleaned_query,
+        "scope": "chat",
+        "order": "newest_first",
+        "chat_name": resolved_chat,
+        "total_matches": total_matches,
+        "matches": page_msgs,
+        "matched_chats": [summary] if all_items else [],
+        "returned_count": len(page_msgs),
+        "offset": offset,
+        "limit": limit,
+        "has_more": has_more,
+        "next_offset": (offset + len(page_msgs)) if has_more else None,
+    }
+    if truncated and not has_more:
+        result["scan_truncated"] = True
+    return result

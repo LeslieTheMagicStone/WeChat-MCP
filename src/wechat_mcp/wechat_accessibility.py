@@ -959,6 +959,9 @@ def get_or_capture_main_window(
     return pid, snapshot, layout
 
 
+_ORIG_GET_OR_CAPTURE_MAIN_WINDOW = get_or_capture_main_window
+
+
 def get_wechat_ax_app() -> Any:
     """
     Activate WeChat and return its top-level AXUIElement application handle

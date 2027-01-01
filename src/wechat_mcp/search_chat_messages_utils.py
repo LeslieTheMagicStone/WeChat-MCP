@@ -2863,8 +2863,8 @@ def search_chat_messages_workflow(
 ) -> dict[str, Any]:
     """
     Execute a 100% read-only search across WeChat's local full-text chat history
-    via `Cmd+F` (`Chat History`) -> standalone `SearchMsgWindow`, preserving the active
-    chat and every unread red badge while cleaning up owned search UI in `finally`.
+    using a matching open chat or history window when available, otherwise via
+    `Cmd+F`. Preserve the active chat and unread badges and close owned search UI.
     """
     cleaned_query, cleaned_chat, norm_limit, norm_offset, norm_max_chats = (
         validate_search_chat_messages_arguments(
@@ -2888,6 +2888,30 @@ def search_chat_messages_workflow(
     main_wid = int(main_win["window_id"])
     main_bounds: Rect = main_win["bounds"]
     main_title = str(main_win.get("title") or "Weixin")
+
+    check_cancelled()
+    report_progress(
+        0.0,
+        None,
+        f"Searching WeChat chat history for {cleaned_query!r}...",
+        force=True,
+    )
+
+    if cleaned_chat is not None:
+        from . import search_chat_history_utils as _sch_utils
+
+        result = _sch_utils.try_background_open_chat_message_search(
+            pid,
+            main_wid,
+            main_bounds,
+            main_title,
+            cleaned_chat=cleaned_chat,
+            cleaned_query=cleaned_query,
+            limit=norm_limit,
+            offset=norm_offset,
+        )
+        if result is not None:
+            return result
 
     pre_wins = _wx_vis.list_wechat_windows(pid)
     pre_wids = {int(w["window_id"]) for w in pre_wins}
@@ -2921,14 +2945,6 @@ def search_chat_messages_workflow(
     owned_by_us = False
     triggered_chat_history = False
     need_zero_click_chat_verify = False
-
-    check_cancelled()
-    report_progress(
-        0.0,
-        None,
-        f"Searching WeChat chat history for {cleaned_query!r}...",
-        force=True,
-    )
 
     try:
         search_win: dict[str, Any] | None = None

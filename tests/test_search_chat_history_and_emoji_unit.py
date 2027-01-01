@@ -574,6 +574,8 @@ def test_search_chat_history_fast_path_and_builtin_unsupported_guard() -> None:
             return_value={"window_id": 100, "bounds": snap.bounds, "title": "Weixin"},
         ),
         patch.object(sch_utils, "_find_existing_per_chat_window", return_value=None),
+        patch.object(wx_ax, "get_or_capture_main_window", return_value=(999, snap, layout)),
+        patch.object(wx_ax, "can_reuse_open_chat", return_value=(False, "Leo")),
         patch.object(
             sch_utils, "_try_zero_switch_global_keyword_fast_path", return_value=fake_fast
         ) as fast_mock,
@@ -613,6 +615,74 @@ def test_search_chat_history_fast_path_and_builtin_unsupported_guard() -> None:
     )
     assert bad_out["ok"] is False
     assert bad_out["error_code"] == "invalid_argument"
+
+
+@pytest.mark.parametrize("stale", ["品 Files ×", "old query"])
+def test_reused_history_rejects_stale_search_before_click(stale: str) -> None:
+    snap = _make_snap()
+    layout = sch_utils.detect_per_chat_history_layout(snap.image_1x)
+    with (
+        patch.object(wx_vis, "ocr_region", return_value=[_box(stale, Rect(56, 62, 74, 18))]),
+        patch.object(wx_ax, "click_screen_point") as click,
+        patch.object(wx_ax, "paste_text") as paste,
+        pytest.raises(sch_utils.SearchChatHistoryError) as exc,
+    ):
+        sch_utils._apply_per_chat_all_query(
+            999, 501, snap, layout, "invoice", owned_by_us=False, refresh_fn=lambda **_: snap
+        )
+    assert exc.value.error_code == "history_window_unavailable"
+    click.assert_not_called()
+    paste.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "query, retry_boxes, changed, ok",
+    [
+        ("🍎", [_box("Q Search", Rect(56, 62, 74, 18))], True, False),
+        ("Files", [_box("品 Files ×", Rect(56, 62, 74, 18))], True, False),
+        ("🍎", [], True, True),  # Vision can miss emoji-only queries.
+        ("budget", [_box("Q", Rect(54, 62, 14, 18))], False, False),
+        ("budget", [_box("|", Rect(68, 62, 4, 18))], False, False),
+        ("Files", [_box("Q", Rect(54, 62, 14, 18)), _box("Files", Rect(72, 62, 42, 18))], True, True),
+        ("文件", [_box("Q", Rect(54, 62, 14, 18)), _box("文件", Rect(72, 62, 36, 18))], True, True),
+    ],
+)
+def test_background_query_retries_placeholder_and_verifies_bar(
+    query: str, retry_boxes: list[OCRTextBox], changed: bool, ok: bool
+) -> None:
+    before, blank, results = _make_snap(), _make_snap(), _make_snap()
+    paint_text_box(before.image_1x, Rect(80, 250, 90, 16), (180, 180, 180))
+    paint_text_box(results.image_1x, Rect(80, 190, 90, 16), (210, 210, 210))
+    layout = sch_utils.detect_per_chat_history_layout(before.image_1x)
+    frames = iter([results, blank, blank, results])
+    row = [_box("row", Rect(80, 190, 90, 16))]
+    ocr_side = (
+        [row, [_box("Q Search", Rect(56, 62, 74, 18))], [], [], row, retry_boxes]
+        if changed
+        else [retry_boxes, retry_boxes]
+    )
+
+    def _apply() -> WindowSnapshot:
+        return sch_utils._apply_per_chat_all_query(
+            999, 501, before, layout, query, owned_by_us=True,
+            refresh_fn=lambda **_: next(frames) if changed else before,
+        )
+
+    with (
+        patch.object(sch_utils.time, "sleep"),
+        patch.object(wx_ax, "click_screen_point"),
+        patch.object(wx_ax, "paste_text") as paste,
+        patch.object(sch_utils, "invalidate_slps_focus") as reset,
+        patch.object(wx_vis, "ocr_region", side_effect=ocr_side),
+    ):
+        if ok:
+            assert _apply() is results
+        else:
+            with pytest.raises(sch_utils.SearchChatHistoryError) as exc:
+                _apply()
+            assert exc.value.error_code == "history_window_unavailable"
+    assert paste.call_count == 2
+    reset.assert_called_once_with(999, 501)
 
 
 # ---------------------------------------------------------------------------
@@ -3539,6 +3609,7 @@ def test_issue62_63_fast_path_bg_fallback_frame0_shortcut_and_date_bg_fallback(
                 _box("Leo", Rect(86.0, 196.0, 56.0, 16.0)),
                 _box("14:20", Rect(486.0, 196.0, 42.0, 16.0)),
                 _box("quarterly budget approved", Rect(86.0, 220.0, 210.0, 16.0)),
+                _box("budget", Rect(56, 62, 74, 18)),
             ],
         ),
     ):
@@ -3755,15 +3826,19 @@ def test_issue62_63_fast_path_bg_fallback_frame0_shortcut_and_date_bg_fallback(
             )
     assert unexh_exc.value.error_code == "date_picker_unavailable"
 
-    # 4. Live WeChat self-activation guard (`activate_on_enter=False`) wraps
-    #    `_open_per_chat_history_window_from_open_chat` so `UniqueChatSearchMsgWindow`
-    #    self-activation restores the user's prior frontmost app on exit:
-    guard_calls: list[tuple[str, bool]] = []
+    # 4. Recovery can hold its own focus lease from capture until after close.
+    guard_calls: list[Any] = []
 
     @contextmanager
     def _spy_fg_guard(_pid: Any, *, reason: str, activate_on_enter: bool = True, **_kw: Any) -> Any:
         guard_calls.append((reason, activate_on_enter))
         yield
+        guard_calls.append("exit")
+
+    def _capture(_pid, win, *, session_stack, recovery_state, **_kw):
+        guard_calls.append("capture")
+        session_stack.callback(guard_calls.append, "release")
+        return wx_ax.NormalizedWindowSession(win, p_sn_0, recovery_state)
 
     with (
         patch.object(wx_ax, "activate_wechat", return_value=888),
@@ -3775,14 +3850,17 @@ def test_issue62_63_fast_path_bg_fallback_frame0_shortcut_and_date_bg_fallback(
         ),
         patch.object(wx_ax, "can_reuse_open_chat", return_value=(True, "Leo")),
         patch.object(sch_utils, "require_foreground_session", side_effect=_spy_fg_guard),
+        patch.object(sch_utils, "_snapshot_live_ax_window_ids", return_value=set()),
+        patch.object(sch_utils, "_list_all_pid_cgwindows", return_value=[]),
         patch.object(
             sch_utils,
-            "_open_per_chat_history_window_from_open_chat",
-            return_value=(p_win, p_sn_0, True, "Leo"),
+            "_trigger_per_chat_history_window",
+            side_effect=lambda *a, **kw: guard_calls.append("open") or (p_win, True, "Leo"),
         ),
-        patch.object(sch_utils, "_close_per_chat_history_window"),
+        patch.object(wx_ax, "ensure_window_capturable", _capture),
+        patch.object(sch_utils, "_close_history_window_by_id", lambda *_: guard_calls.append("close")),
         patch.object(sch_utils, "_is_per_chat_search_bar_unfiltered", return_value=True),
-        patch.object(wx_vis, "ocr_region", return_value=frame0_boxes),
+        patch.object(wx_vis, "ocr_region", side_effect=lambda *_: guard_calls.append("ocr") or frame0_boxes),
     ):
         g_res = sch_utils.search_chat_history_workflow(
             chat_name="Leo",
@@ -3791,7 +3869,11 @@ def test_issue62_63_fast_path_bg_fallback_frame0_shortcut_and_date_bg_fallback(
             date_to=today_iso,
         )
     assert g_res["ok"] is True
-    assert ("guard_per_chat_history_self_activation", False) in guard_calls
+    assert guard_calls == [
+        ("open_per_chat_history_window", False), "open", "exit",
+        "capture", "ocr",
+        ("close_per_chat_history_window", False), "close", "exit", "release",
+    ]
 
     # 5. Locked macOS screen (`is_macos_screen_locked=True`) skips 2.15s `'Date'` popup waits:
     #    - Completes in background when `fb_exhausted=True`

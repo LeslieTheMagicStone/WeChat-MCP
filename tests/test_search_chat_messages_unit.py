@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+from unittest.mock import Mock
+
 from PIL import Image, ImageDraw
 import pytest
 
-from conftest import make_snapshot
+from conftest import make_dark_wechat_window, make_snapshot
 import wechat_mcp.mcp_server as server_mod
+import wechat_mcp.search_chat_history_utils as history_mod
 import wechat_mcp.search_chat_messages_utils as search_mod
 from wechat_mcp.search_chat_messages_utils import (
     SearchChatMessagesError,
@@ -22,6 +25,7 @@ from wechat_mcp.search_chat_messages_utils import (
     validate_search_chat_messages_arguments,
 )
 import wechat_mcp.wechat_accessibility as wx_ax
+from wechat_mcp.wechat_errors import WeChatOperationError
 from wechat_mcp.wechat_vision import (
     OCRTextBox,
     Rect,
@@ -429,6 +433,167 @@ def test_anti_starvation_quotas_and_coordinate_safety(
     clicker.click_left_row(snap, layout, (140.0, 210.0))
     assert len(clicked_pts) == 2
     assert slept and slept[0] >= 0.45
+
+
+@pytest.fixture
+def open_chat_search(monkeypatch: pytest.MonkeyPatch):
+    vis = search_mod._wx_vis
+    snap = make_snapshot(make_dark_wechat_window(900, 640, composer_y=520))
+    layout = vis.detect_main_window_layout(snap.image_1x)
+    main = {"window_id": 1, "bounds": snap.bounds}
+    history = {"window_id": 2, "bounds": Rect(0, 0, 560, 640), "title": 'Chat history with "Leo"'}
+    windows = [main]
+    events = []
+
+    def _click(x: float, y: float) -> None:
+        if (x, y) == (780, 26):
+            events.append("open")
+            windows.append(history)
+        else:
+            assert (x, y) == (120, 66)
+
+    def _close(*_) -> None:
+        events.append("close")
+        windows.remove(history)
+
+    monkeypatch.setattr(search_mod.time, "sleep", lambda _: None)
+    monkeypatch.setattr(wx_ax, "activate_wechat", lambda: 999)
+    monkeypatch.setattr(vis, "find_main_wechat_window", lambda _: main)
+    monkeypatch.setattr(vis, "list_wechat_windows", lambda _: windows)
+    captured = make_snapshot(Image.new("RGB", (560, 640)), window_id=2, title=history["title"])
+    monkeypatch.setattr(vis, "capture_window", lambda _: captured)
+    bar = OCRTextBox("bill", Rect(56, 62, 74, 18), 0.99)
+    monkeypatch.setattr(vis, "ocr_region", lambda *_: [bar] if "bill" in events else [])
+    monkeypatch.setattr(history_mod, "_list_all_pid_cgwindows", lambda *_a, **_kw: [])
+    monkeypatch.setattr(wx_ax, "get_or_capture_main_window", lambda **_: (999, snap, layout))
+    monkeypatch.setattr(wx_ax, "get_current_chat_name", lambda: "Leo")
+    monkeypatch.setattr(wx_ax, "extract_chat_title_and_count_from_header", lambda *_: ("Leo", None))
+    monkeypatch.setattr(wx_ax, "detect_chat_header_history_button", lambda *_: (780, 26))
+    monkeypatch.setattr(wx_ax, "click_screen_point", _click)
+    monkeypatch.setattr(wx_ax, "post_scroll", lambda *_: None)
+    monkeypatch.setattr(wx_ax, "paste_text", lambda q, **_: events.append(q))
+    monkeypatch.setattr(history_mod, "_close_per_chat_history_window", _close)
+    monkeypatch.setattr(wx_ax, "focus_and_type_search", lambda _: events.append("Cmd+F"))
+    monkeypatch.setattr(wx_ax, "dismiss_search_popup_if_open", lambda: None)
+    for mod in (search_mod, history_mod):
+        monkeypatch.setattr(mod, "ensure_main_window_frontmost", lambda *_: None)
+        monkeypatch.setattr(mod, "_locate_and_click_chat_history_in_popup", lambda *a, **kw: False)
+        monkeypatch.setattr(mod, "verify_chat_exists_zero_click", lambda chat: (chat, {}))
+    return history, windows, events
+
+
+@pytest.mark.parametrize(
+    "count, total, next_offset, capped",
+    [(3, None, 2, False), (2, 2, None, False), (2, None, None, True), (0, 0, None, False)],
+)
+def test_background_single_chat_schema(monkeypatch, open_chat_search, count, total, next_offset, capped) -> None:
+    history, windows, events = open_chat_search
+    windows.append(history)
+    items = [{"sender": "Me", "time": None, "text": f"bill {i}", "date": None} for i in range(count)]
+    collect = Mock(return_value=(items, total is not None, total is None, None))
+    monkeypatch.setattr(history_mod, "_collect_all_messages_newest_first", collect)
+    result = search_chat_messages_workflow(" bill ", chat_name="Leo", limit=1, offset=1)
+    assert events == ["bill"]
+    args = collect.call_args.kwargs
+    assert args["needed_count"] == 3
+    assert args["max_scrolls_override"] == search_mod._compute_search_detail_max_scrolls(3)
+    match = {"chat_name": "Leo", "sender": "Me", "time": None, "text": "bill 1"}
+    summary = {"chat_name": "Leo", "returned_count": 1}
+    if total is not None:
+        summary["match_count"] = total
+    assert result == {
+        "ok": True, "query": "bill", "scope": "chat", "order": "newest_first",
+        "chat_name": "Leo", "total_matches": total, "matches": [match] if count else [],
+        "matched_chats": [summary] if count else [], "returned_count": int(bool(count)),
+        "offset": 1, "limit": 1, "has_more": next_offset is not None, "next_offset": next_offset,
+        **({"scan_truncated": True} if capped else {}),
+    }
+
+
+@pytest.mark.parametrize("target, lookups", [("Le…", 0), ("Leo", 2)])
+@pytest.mark.parametrize("search", [search_chat_messages_workflow, history_mod.search_chat_history_workflow])
+def test_elided_or_vanished_history_skips_main_window(monkeypatch, open_chat_search, target, lookups, search) -> None:
+    history, _, events = open_chat_search
+    lookup = Mock(side_effect=[(history, "Leo"), None])
+    monkeypatch.setattr(history_mod, "_find_existing_per_chat_window", lookup)
+    monkeypatch.setattr(wx_ax, "get_or_capture_main_window", lambda **_: pytest.fail("main window"))
+    assert search(query="bill", chat_name=target)["chat_name"] == target
+    assert lookup.call_count == lookups
+    assert events == ["Cmd+F"]
+
+
+def test_history_prefers_current_chat_and_releases_before_fallback(monkeypatch, open_chat_search) -> None:
+    _, _, events = open_chat_search
+    monkeypatch.setattr(history_mod, "_collect_all_messages_newest_first", lambda **_: ([], True, False, None))
+    assert history_mod.search_chat_history_workflow(query="bill")["chat_name"] == "Leo"
+    assert events == ["open", "bill", "close"]
+
+    events.clear()
+    assert history_mod.search_chat_history_workflow(query="🍎")["items"] == []
+    assert events == ["open", "🍎", "🍎", "close", "Cmd+F"]
+
+    def _fail(*_, session_stack, **kw):
+        session_stack.callback(events.append, "release")
+        raise history_mod.SearchChatHistoryError("history_window_unavailable", "lost window")
+
+    events.clear()
+    monkeypatch.setattr(history_mod, "_open_per_chat_history_window_from_open_chat", _fail)
+    assert history_mod.search_chat_history_workflow("Leo", query="bill")["chat_name"] == "Leo"
+    assert events == ["release", "Cmd+F"]
+
+
+def test_wrong_history_title_rejected_before_capture_or_reset(monkeypatch, open_chat_search) -> None:
+    history, windows, events = open_chat_search
+    history["title"] = 'Chat history with "Other"'
+    monkeypatch.setattr(wx_ax, "ensure_window_capturable", lambda *a, **kw: pytest.fail("wrong window"))
+    search_chat_messages_workflow("bill", chat_name="Leo")
+    assert events == ["open", "close", "Cmd+F"]
+
+    # A reused window can also change title during capture.
+    events.clear()
+    live = Mock(window=history, snapshot=search_mod._wx_vis.capture_window(history))
+    windows.append({**history, "title": 'Chat history with "Leo"'})
+    monkeypatch.setattr(wx_ax, "ensure_window_capturable", Mock(return_value=live))
+    monkeypatch.setattr(history_mod, "_reset_reused_per_chat_window", lambda *a, **kw: pytest.fail("reset"))
+    search_chat_messages_workflow("bill", chat_name="Leo")
+    assert events == ["Cmd+F"]
+
+
+def test_history_title_accepts_wecom_blur_and_upgrades_current_chat_header(
+    monkeypatch, open_chat_search
+) -> None:
+    history, _, events = open_chat_search
+    monkeypatch.setattr(history_mod, "_collect_all_messages_newest_first", lambda **_: ([], True, False, None))
+
+    # Explicit target tolerates WeCom @Org header OCR blur against the true OS window title.
+    history["title"] = 'Chat history with "饭团福利官@饭团外卖"'
+    monkeypatch.setattr(wx_ax, "get_current_chat_name", lambda: "饭团福利官@仮因外变")
+    res = search_chat_messages_workflow("bill", chat_name="饭团福利官@仮因外变")
+    assert res["chat_name"] == "饭团福利官@饭团外卖"
+    assert events == ["open", "bill", "close"]
+
+    # chat_name=None upgrades a short emoji-dropped OCR header to the exact OS window title.
+    events.clear()
+    history["title"] = 'Chat history with "🎉派对"'
+    monkeypatch.setattr(wx_ax, "get_current_chat_name", lambda: "派对")
+    res_cur = history_mod.search_chat_history_workflow(query="bill")
+    assert res_cur["chat_name"] == "🎉派对"
+    assert events == ["open", "bill", "close"]
+
+
+def test_background_search_error_cleanup(monkeypatch, open_chat_search) -> None:
+    _, _, events = open_chat_search
+    error = WeChatOperationError("screen_locked", "locked")
+    collect = Mock(side_effect=[RuntimeError("lost window"), error])
+    monkeypatch.setattr(history_mod, "_collect_all_messages_newest_first", collect)
+    search_chat_messages_workflow("bill", chat_name="Leo")
+    assert events == ["open", "bill", "close", "Cmd+F"]
+
+    events.clear()
+    with pytest.raises(WeChatOperationError) as exc:
+        search_chat_messages_workflow("bill", chat_name="Leo")
+    assert exc.value is error
+    assert events == ["open", "bill", "close"]
 
 
 def test_workflow_zero_hit_distinguishes_existing_chat_vs_chat_not_found(

@@ -282,7 +282,7 @@ search_chat_messages(query: str, chat_name: str | null = null, limit: int = 20,
                      offset: int = 0, max_chats: int = 5) -> dict
 ```
 
-Searches WeChat's local full-text chat history across all conversations (`chat_name=null`) or within a single conversation (`chat_name="..."`) via `Cmd+F` (`Chat History` / `聊天记录`) and WeChat's standalone `Search chat history` (`SearchMsgWindow`) window. Any search window it opened is closed in `finally`.
+Searches WeChat's local full-text chat history. For a single conversation, the tool first tries a matching history window or the open chat's history button in the background, without opening Chat Info. Global searches and single-chat fallbacks use `Cmd+F` (`SearchMsgWindow`). The tool closes only windows it opened.
 
 Parameters:
 
@@ -308,7 +308,7 @@ Returns:
   "scope": "global" | "chat",
   "order": "newest_first",
   "chat_name": str,               # only when scope == "chat"
-  "total_matches": int,           # only when scope == "chat"
+  "total_matches": int | null,    # single chat only, null if the full count is unknown
   "matches": [{"chat_name": str, "sender": str, "time": str | null, "text": str}],
   "matched_chats": [{"chat_name": str, "match_count"?: int, "returned_count"?: int, ...}],
   "returned_count": int,
@@ -343,8 +343,8 @@ Parameters:
 
 Behavior:
 
-- **Zero-switch keyword fast path**: when `category == "all"` and `query` is non-empty, automatically uses WeChat's global `Search chat history` window without switching the main window's active chat or clearing unread badges (also supporting drawerless built-in sessions such as `"File Transfer"`).
-- **Per-chat category & date window**: when `category != "all"` or `query` is `null`, drives `<chat>`'s `Search Chat History` window (`UniqueChatSearchMsgWindow`) directly via the chat header's `[💬...]` history button (with automatic fallback to `Chat Info (...) -> Search Chat History`) in background window-routed mode without stealing foreground focus — supporting contacts, groups, and built-in sessions such as `"File Transfer"`, and automatically normalizing off-screen frames or macOS Stage Manager side-strip thumbnails before capture. Opening a chat that is not currently active marks it read in WeChat.
+- **Keyword search**: With `category="all"` and a keyword, the tool first looks for a matching history window. For the current chat, it can open one via the history button or Chat Info drawer. If the window is unavailable or the query fails, it tries global `Cmd+F` search before switching chats. If opening or closing a history window brings WeChat to the front, the tool restores the previous app unless window recovery still needs focus.
+- **Per-chat category & date window**: when `category != "all"` or `query` is `null`, drives `<chat>`'s `Search Chat History` window (`UniqueChatSearchMsgWindow`) directly via the chat header's `[💬...]` history button (with automatic fallback to `Chat Info (...) -> Search Chat History`) in background window-routed mode, supporting contacts, groups, and built-in sessions such as `"File Transfer"`, and automatically normalizing off-screen frames or macOS Stage Manager side-strip thumbnails before capture. Opening a chat that is not currently active marks it read in WeChat.
 - **Native calendar jump (`"order": "oldest_first"`)**: when `category == "all"`, `query == null`, and `date_from` is set, drives WeChat's `Date` (`Select send date`) `layer=3` calendar picker (borrowing a brief typing-pause-aware foreground lease to open the popup, releasing focus immediately after day selection when Stage Manager is off so timeline scrolling continues in the background, or holding the lease until cleanup when Stage Manager is active) to jump to the earliest active day in `[date_from, date_to]` (returning `items=[]` immediately when no day in range has messages) and scans forward chronologically (`oldest_first`) until passing `date_to`. All other modes scan in `"newest_first"` order.
 - **Built-in notification session fallback (`"source": "main_chat_pane"`)**: built-in notification sessions equipped with a message canvas (such as `"Weixin Team"` / `"WeChat Team"` / `"微信团队"`, which lack a header history button and `Chat Info` drawer) automatically fall back when `category == "all"` to read-only backward paging over the open main chat pane (`expand_forwarded=false, transcribe_voice=false`), resolving centered timestamp dividers against `[date_from, date_to]` and `query` (composer-less views without a message canvas, such as `"Weixin Pay"` or `"Service Notifications"`, return `error_code="history_window_unsupported"`).
 

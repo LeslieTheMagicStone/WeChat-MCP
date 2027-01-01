@@ -793,7 +793,8 @@ def search_chat_messages(
 ) -> dict[str, Any]:
     """
     Search WeChat's local full-text chat history across all conversations or within
-    a single conversation via WeChat's standalone `Search chat history` window.
+    a single conversation. Single-chat searches first reuse a matching history window
+    or open it from the current chat's history button. Other searches use `Cmd+F`.
 
     100% read-only and unread-safe: never switches the main WeChat window's active
     chat or clears unread red badges, and closes any newly opened search window
@@ -819,7 +820,8 @@ def search_chat_messages(
     - `query`: normalized query string
     - `scope`: `"global"` or `"chat"`
     - `order`: `"newest_first"`
-    - `chat_name`, `total_matches`: included when `scope == "chat"`
+    - `chat_name`, `total_matches`: included when `scope == "chat"` (total may be
+      `None` if scanning stopped before the end of the results)
     - `matches`: list of `{"chat_name": str, "sender": str, "time": str | None, "text": str}`
       ordered newest -> oldest within each session
     - `matched_chats`: list of `{"chat_name": str, "match_count"?: int, "returned_count"?: int, ...}`
@@ -895,15 +897,14 @@ def search_chat_history(
     `channels`) via WeChat's `Search Chat History` window without downloading attachments.
 
     Read-only behavior:
-    - When `category == "all"` and `query` is non-empty, automatically uses WeChat's
-      global `Search chat history` window without switching the main window's active
-      chat or clearing unread red badges.
+    - With `category == "all"` and a keyword, prefer a matching history window or
+      search the current chat in the background. Otherwise try global `Cmd+F` search
+      before switching chats.
     - When `category != "all"` or `query` is `None`, opens the target session's
       `Search Chat History` window directly via the chat header's `[💬...]` history
       button (falling back to `Chat Info (...) -> Search Chat History` when needed) in
       background routed mode — supporting contacts, group chats, and built-in sessions
-      such as `"File Transfer"` with zero foreground focus steal (switching to a
-      non-active chat focuses that session in WeChat).
+      such as `"File Transfer"`. Opening a different chat marks it read in WeChat.
 
     Args:
     - `chat_name`: Exact display name of the contact or group. Omit or pass `None` to
